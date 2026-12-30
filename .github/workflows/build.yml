@@ -1,0 +1,170 @@
+name: Build GW7 BakaSU boot
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      WORK: /tmp/gw7-build
+      DIST: ${{ github.workspace }}/dist
+      PYTHONUNBUFFERED: '1'
+      GIT_TERMINAL_PROMPT: '0'
+      UNSIGNED: 'false'
+      BOOT_URL: 'https://aka.doubaocdn.com/s/Duzr7MBu2w'
+
+    steps:
+      - name: Checkout helper repo
+        uses: actions/checkout@v4
+
+      - name: Clone upstream scripts
+        run: git clone --depth 1 https://github.com/gohj99/galaxy-watch-bakasu-boot-build.git /tmp/upstream
+
+      - name: Install Ubuntu build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libssl-dev libelf-dev libncurses-dev \
+            dwarves cpio lz4 rsync unzip xz-utils zstd file curl git pkg-config \
+            openssl ca-certificates gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
+            python3 python3-cryptography python3-lz4 python3-pyelftools util-linux
+
+      - name: Provide swap for kernel BTF on smaller runners
+        run: |
+          memory_kib=$(awk '/MemTotal:/ {print $2}' /proc/meminfo)
+          swap_kib=$(awk '/SwapTotal:/ {print $2}' /proc/meminfo)
+          if (( memory_kib < 12 * 1024 * 1024 && swap_kib < 4 * 1024 * 1024 )); then
+            sudo fallocate -l 4G "$RUNNER_TEMP/gw-build.swap"
+            sudo chmod 600 "$RUNNER_TEMP/gw-build.swap"
+            sudo mkswap "$RUNNER_TEMP/gw-build.swap"
+            sudo swapon "$RUNNER_TEMP/gw-build.swap"
+          fi
+          free -h
+
+      - name: Resolve Samsung source archive URLs
+        id: links
+        working-directory: /tmp/upstream
+        env:
+          MODEL: SM-L310
+          FIRMWARE: L310XXS2BZF4
+        run: |
+          python3 scripts/find_source_links.py --model "$MODEL" --firmware "$FIRMWARE" --output /tmp/source-links
+          cat /tmp/source-links/summary.md || true
+
+      - name: Generate AVB signing key
+        run: |
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 -out "$RUNNER_TEMP/avb.pem"
+          openssl pkey -in "$RUNNER_TEMP/avb.pem" -check -noout
+          echo "AVB_PRIVATE_KEY_B64=$(base64 -w0 "$RUNNER_TEMP/avb.pem")" >> "$GITHUB_ENV"
+
+      - name: Validate inputs and signing setting
+        working-directory: /tmp/upstream
+        env:
+          SOURCE_URLS: ${{ steps.links.outputs.source_urls }}
+        run: |
+          python3 - <<'PY'
+          import os, sys
+          sys.path.insert(0, 'scripts')
+          from boot_image import decode_signing_key
+          from pathlib import Path
+          import tempfile
+          if not os.environ['BOOT_URL'].strip() or not os.environ['SOURCE_URLS'].strip():
+              raise SystemExit('Provide stock boot and source archive download URLs')
+          if os.environ['UNSIGNED'] != 'true':
+              with tempfile.TemporaryDirectory() as folder:
+                  decode_signing_key(os.environ['AVB_PRIVATE_KEY_B64'], Path(folder) / 'key.pem')
+          PY
+
+      - name: Download stock boot and recover config and public module keys
+        working-directory: /tmp/upstream
+        run: python3 scripts/boot_image.py inspect --url "$BOOT_URL" --work "$WORK/stock"
+
+      - name: Download and merge source archives in order
+        working-directory: /tmp/upstream
+        env:
+          SOURCE_URLS: ${{ steps.links.outputs.source_urls }}
+        run: |
+          python3 scripts/gw7/source_archives.py \
+            --output "$WORK/src/kernel" \
+            --manifest "$WORK/source-manifest.json" \
+            --downloads "$WORK/downloads"
+
+      - name: Resolve BakaSU commit and prepare kernel and toolchain
+        working-directory: /tmp/upstream
+        run: |
+          python3 scripts/gw7/prepare_kernel.py \
+            --source "$WORK/src/kernel" \
+            --work "$WORK" \
+            --stock-dir "$WORK/stock" \
+            --source-manifest "$WORK/source-manifest.json" \
+            --output "$WORK/out"
+
+      - name: Compile BakaSU Image and modules
+        working-directory: /tmp/upstream
+        run: python3 scripts/gw7/compile_kernel.py --work "$WORK" --jobs "$(nproc)"
+
+      - name: Package boot, sign when enabled and verify
+        working-directory: /tmp/upstream
+        run: |
+          pack_args=(
+            --stock "$WORK/stock/stock-boot.img"
+            --kernel "$WORK/out/arch/arm64/boot/Image"
+          )
+          if [[ "$UNSIGNED" == 'true' ]]; then
+            pack_args+=(--unsigned)
+          else
+            python3 scripts/boot_image.py pack "${pack_args[@]}" --unsigned \
+              --output "$WORK/boot-unsign.img" \
+              --manifest "$WORK/boot-unsign-manifest.json"
+          fi
+          python3 scripts/boot_image.py pack "${pack_args[@]}" \
+            --output "$WORK/boot.img" \
+            --manifest "$WORK/boot-manifest.json"
+
+      - name: Set AP tar filename
+        id: ap_name
+        if: ${{ always() && !cancelled() }}
+        run: echo "filename=AP_$(date -u +%Y%m%d_%H%M%S).tar.md5" >> "$GITHUB_OUTPUT"
+
+      - name: Collect boot results and hashes
+        id: results
+        if: ${{ always() && !cancelled() }}
+        working-directory: /tmp/upstream
+        run: python3 scripts/collect_results.py --work "$WORK" --output "$DIST" --ap-tar-md5-output "$WORK/${{ steps.ap_name.outputs.filename }}"
+
+      - name: Upload boot and public build reports
+        if: ${{ always() && !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ format('gw7_{0}', steps.results.outputs.artifact_name || format('build-reports-{0}', github.run_id)) }}
+          path: dist/
+          if-no-files-found: warn
+          compression-level: 6
+
+      - name: Upload separate timestamped AP.tar.md5 artifact
+        if: ${{ always() && !cancelled() && steps.results.outputs.ap_tar_md5 == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.ap_name.outputs.filename }}
+          path: ${{ format('{0}/{1}', env.WORK, steps.ap_name.outputs.filename) }}
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Publish AP to GitHub Release
+        if: ${{ always() && !cancelled() && steps.results.outputs.ap_tar_md5 == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="build-${GITHUB_RUN_ID}"
+          gh release create "$tag" "$WORK/${{ steps.ap_name.outputs.filename }}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "GW7 L310 BakaSU boot ${GITHUB_RUN_ID}" \
+            --notes "Auto build of BakaSU-patched boot image for SM-L310 firmware L310XXS2BZF4." || \
+          gh release upload "$tag" "$WORK/${{ steps.ap_name.outputs.filename }}" --repo "$GITHUB_REPOSITORY" --clobber
